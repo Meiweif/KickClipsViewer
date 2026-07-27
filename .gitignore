@@ -29,3 +29,8 @@ Desktop.ini
 *.log
 npm-debug.log*
 .cache/
+
+# Analytics server runtime
+server/data/
+server/venv/
+server/__pycache__/

@@ -5,10 +5,10 @@ import {
   getClipStorageKey,
   CLIPS_PAGE_LIMIT
 } from '../lib/kick-api.js';
-import { loadAllClips, isReliableClipsTotal } from '../lib/clip-loader.js';
+import { loadAllClips, isReliableClipsTotal, buildKickClipsCursor, isKickClipsCursor } from '../lib/clip-loader.js';
 import { VERIFIED_BADGE_URL, downloadHlsAsBlob } from '../lib/clip-player.js';
 import { getCreatorStats, formatLongDate, getClipThumbUrl } from '../lib/creator-stats.js';
-import { t, getLocale, getLanguage, loadLanguage, setLanguage, pluralizeClips } from '../lib/i18n.js';
+import { t, getLocale, getLanguage, loadLanguage, setLanguage, pluralizeClips, normalizeLang } from '../lib/i18n.js';
 import { checkChannelOnKick } from '../lib/validate-channel.js';
 import {
   normalizeChannel,
@@ -16,10 +16,22 @@ import {
   applyChannelPaste,
   finalizeChannelInput
 } from '../lib/channel-input.js';
+import {
+  startNotificationPolling,
+  setNotificationsEnabled,
+  isNotificationsEnabled
+} from '../lib/notifications.js';
 
-const PAGE_SIZE = 100;
+const PAGE_SIZE_OPTIONS = [30, 40, 50, 60, 70, 80, 90, 100];
+const DEFAULT_PAGE_SIZE = 100;
+const PAGE_SIZE_STORAGE_KEY = 'clipsPageSize';
 const LOAD_CANCELLED = 'LOAD_CANCELLED';
 let hlsInstance = null;
+
+function normalizePageSize(value) {
+  const size = Number(value);
+  return PAGE_SIZE_OPTIONS.includes(size) ? size : DEFAULT_PAGE_SIZE;
+}
 
 function tr(key, vars = {}) {
   return t(key, vars);
@@ -64,9 +76,22 @@ const errorText = document.getElementById('error-text');
 const clipsBody = document.getElementById('clips-body');
 const emptyState = document.getElementById('empty-state');
 const pageInfoElements = document.querySelectorAll('.page-info');
+const pageSizeLabel = document.querySelector('.page-size-label');
+const pageSizeSelect = document.getElementById('page-size-select');
+const pageSizeTrigger = pageSizeSelect?.querySelector('.custom-select-trigger');
+const pageSizeValue = pageSizeSelect?.querySelector('.custom-select-value');
+const pageSizeMenu = pageSizeSelect?.querySelector('.custom-select-menu');
+const pageSizeOptions = pageSizeSelect ? pageSizeSelect.querySelectorAll('.custom-select-option') : [];
 const prevButtons = document.querySelectorAll('.prev-btn');
 const nextButtons = document.querySelectorAll('.next-btn');
 const searchInput = document.getElementById('search-input');
+const creatorFilterBtn = document.getElementById('creator-filter-btn');
+const creatorFilterPopover = document.getElementById('creator-filter-popover');
+const creatorFilterInput = document.getElementById('creator-filter-input');
+const creatorFilterApply = document.getElementById('creator-filter-apply');
+const creatorFilterClear = document.getElementById('creator-filter-clear');
+const colCreatorLabel = document.getElementById('col-creator-label');
+const creatorFilterLabel = document.getElementById('creator-filter-label');
 const sortSelect = document.getElementById('sort-select');
 const sortTrigger = sortSelect.querySelector('.custom-select-trigger');
 const sortValue = sortSelect.querySelector('.custom-select-value');
@@ -80,6 +105,7 @@ const settingsModalClose = document.getElementById('settings-modal-close');
 const settingsChangeChannelBtn = document.getElementById('settings-change-channel-btn');
 const settingsLangButtons = document.querySelectorAll('#settings-modal .lang-btn');
 const settingsAnalyticsToggle = document.getElementById('settings-analytics-toggle');
+const settingsNotificationsToggle = document.getElementById('settings-notifications-toggle');
 const settingsLearnMoreBtn = document.getElementById('settings-learn-more');
 const channelModal = document.getElementById('channel-modal');
 const channelModalInput = document.getElementById('channel-modal-input');
@@ -106,13 +132,20 @@ const userPopoverAvatar = document.getElementById('user-popover-avatar');
 const userPopoverTitle = document.getElementById('user-popover-title');
 const userPopoverSubtitle = document.getElementById('user-popover-subtitle');
 const userPopoverBody = document.getElementById('user-popover-body');
+const footerGithub = document.getElementById('footer-github');
+const footerEmail = document.getElementById('footer-email');
+const footerEmailFeedback = document.getElementById('footer-email-feedback');
+const CONTACT_EMAIL = 'meiweif@proton.me';
+let emailCopiedTimer = null;
 
 const state = {
   allClips: [],
   filteredClips: [],
   currentPage: 1,
+  pageSize: DEFAULT_PAGE_SIZE,
   sort: 'oldest',
   search: '',
+  creatorFilter: '',
   broadcaster: null,
   broadcasterUserId: '',
   loading: false,
@@ -148,8 +181,10 @@ const state = {
   filtersCacheVersion: -1,
   filtersCacheSort: '',
   filtersCacheSearch: '',
+  filtersCacheCreator: '',
   loadCanResume: false,
   resumeCursor: null,
+  lastLoadNextCursor: null,
   pageNavScheduled: false,
   loadPaused: false,
   clipKeyIndex: new Map(),
@@ -245,12 +280,15 @@ function sendRuntimeMessage(message, timeoutMs = 30000) {
   });
 }
 
-async function fetchChannelClipsPage(slug, cursor) {
+async function fetchChannelClipsPage(slug, cursor, pageOptions = {}) {
   const response = await sendRuntimeMessage({
     type: 'GET_CHANNEL_CLIPS',
     slug,
     cursor,
-    broadcasterUserId: state.broadcasterUserId
+    broadcasterUserId: state.broadcasterUserId,
+    sort: pageOptions.sort || '',
+    time: pageOptions.time || '',
+    period: pageOptions.period || ''
   }, 45000);
 
   if (!response?.ok) {
@@ -358,22 +396,22 @@ function setClipsTotalExpected(total, lock = false) {
 }
 
 function getProgressExpectedCount(loaded) {
-  const hint = state.broadcaster?.clipsCount;
-
+  // Kick's channel clipsCount is often inflated (private/deleted/unavailable clips).
+  // Only use totals observed from the live pagination progress.
   if (state.loading || state.loadCanResume) {
-    if (hint && hint > loaded) {
-      return Math.max(hint, state.clipsTotalExpected || 0, loaded);
-    }
-    return Math.max(state.clipsTotalExpected || 0, loaded + CLIPS_PAGE_LIMIT);
+    return Math.max(state.clipsTotalExpected || 0, loaded + (state.loading ? CLIPS_PAGE_LIMIT : 0), loaded);
   }
 
   return state.allClips.length;
 }
 
 function applyClipsTotalUpdate(apiTotal, loaded, hasMore, pageSize = 50) {
+  // Never lock on hasMore=false here: Kick's date feed can end early (~334 for
+  // huge channels like xqc) while later sort/time passes still add unique clips.
   if (!hasMore) {
-    state.clipsTotalExpected = loaded;
-    state.clipsTotalLocked = true;
+    if (!state.clipsTotalLocked) {
+      state.clipsTotalExpected = Math.max(state.clipsTotalExpected || 0, loaded);
+    }
     return;
   }
 
@@ -383,12 +421,6 @@ function applyClipsTotalUpdate(apiTotal, loaded, hasMore, pageSize = 50) {
   }
 
   if (state.clipsTotalLocked || !state.loading) {
-    return;
-  }
-
-  const channelHint = state.broadcaster?.clipsCount;
-  if (channelHint && isReliableClipsTotal(channelHint, loaded)) {
-    state.clipsTotalExpected = Math.max(state.clipsTotalExpected || 0, channelHint);
     return;
   }
 
@@ -525,7 +557,7 @@ function updateLoadProgressUi() {
 
   if (state.allClips.length > 5000) {
     const approxTotal = Math.max(loaded, state.filteredClips.length);
-    const totalPages = Math.max(1, Math.ceil(approxTotal / PAGE_SIZE));
+    const totalPages = Math.max(1, Math.ceil(approxTotal / state.pageSize));
     updateBroadcasterInfo(loaded);
     updatePaginationControls(approxTotal, totalPages);
     showLoadingBanner(getLoadingBannerText());
@@ -534,7 +566,7 @@ function updateLoadProgressUi() {
 
   applyFilters();
   const total = state.filteredClips.length;
-  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const totalPages = Math.max(1, Math.ceil(total / state.pageSize));
   updateBroadcasterInfo(loaded);
   updatePaginationControls(total, totalPages);
   showLoadingBanner(getLoadingBannerText());
@@ -600,9 +632,9 @@ function scheduleTableUpdateDuringLoad(progress) {
 }
 
 function prefetchAllCreatorProfiles() {
-  const visibleStart = (state.currentPage - 1) * PAGE_SIZE;
-  const visible = state.filteredClips.slice(visibleStart, visibleStart + PAGE_SIZE);
-  const source = visible.length ? visible : state.allClips.slice(0, PAGE_SIZE);
+  const visibleStart = (state.currentPage - 1) * state.pageSize;
+  const visible = state.filteredClips.slice(visibleStart, visibleStart + state.pageSize);
+  const source = visible.length ? visible : state.allClips.slice(0, state.pageSize);
 
   const ids = [...new Set(source.map((clip) => clip.creator_id).filter(Boolean))];
   const logins = [...new Set(source.map((clip) => clip.creator_slug).filter(Boolean))];
@@ -667,7 +699,10 @@ function filtersNeedRefresh() {
   return state.filtersCacheVersion !== state.clipsDataVersion
     || state.filtersCacheSort !== state.sort
     || state.filtersCacheSearch !== state.search
-    || (!state.search.trim() && state.filteredClips.length !== state.allClips.length);
+    || state.filtersCacheCreator !== state.creatorFilter
+    || (!state.search.trim()
+      && !state.creatorFilter.trim()
+      && state.filteredClips.length !== state.allClips.length);
 }
 
 function applyFilters() {
@@ -675,16 +710,74 @@ function applyFilters() {
 
   if (!cacheHit) {
     const base = sortClips(state.allClips, state.sort);
-    state.filteredClips = filterClips(base, state.search);
+    state.filteredClips = filterClips(base, state.search, state.creatorFilter);
     state.filtersCacheVersion = state.clipsDataVersion;
     state.filtersCacheSort = state.sort;
     state.filtersCacheSearch = state.search;
+    state.filtersCacheCreator = state.creatorFilter;
   }
 
-  const totalPages = Math.max(1, Math.ceil(state.filteredClips.length / PAGE_SIZE));
+  const totalPages = Math.max(1, Math.ceil(state.filteredClips.length / state.pageSize));
   if (state.currentPage > totalPages) {
     state.currentPage = totalPages;
   }
+}
+
+function updateCreatorFilterButton() {
+  const active = Boolean(state.creatorFilter.trim());
+  creatorFilterBtn.classList.toggle('active', active);
+  creatorFilterBtn.setAttribute('aria-expanded', creatorFilterPopover.classList.contains('hidden') ? 'false' : 'true');
+}
+
+function positionCreatorFilterPopover() {
+  const rect = creatorFilterBtn.getBoundingClientRect();
+  const popWidth = 240;
+  const gap = 6;
+  const margin = 8;
+
+  let left = rect.left;
+  let top = rect.bottom + gap;
+
+  const maxLeft = window.innerWidth - popWidth - margin;
+  if (left > maxLeft) {
+    left = Math.max(margin, maxLeft);
+  }
+
+  creatorFilterPopover.style.left = `${Math.round(left)}px`;
+  creatorFilterPopover.style.top = `${Math.round(top)}px`;
+
+  // If not enough space below, flip above the button.
+  requestAnimationFrame(() => {
+    const popRect = creatorFilterPopover.getBoundingClientRect();
+    if (popRect.bottom > window.innerHeight - margin) {
+      const above = rect.top - popRect.height - gap;
+      if (above >= margin) {
+        creatorFilterPopover.style.top = `${Math.round(above)}px`;
+      }
+    }
+  });
+}
+
+function openCreatorFilterPopover() {
+  creatorFilterInput.value = state.creatorFilter;
+  creatorFilterPopover.classList.remove('hidden');
+  positionCreatorFilterPopover();
+  updateCreatorFilterButton();
+  creatorFilterInput.focus();
+  creatorFilterInput.select();
+}
+
+function closeCreatorFilterPopover() {
+  creatorFilterPopover.classList.add('hidden');
+  updateCreatorFilterButton();
+}
+
+function applyCreatorFilter(value) {
+  state.creatorFilter = String(value || '').trim().replace(/^@+/, '');
+  state.currentPage = 1;
+  updateCreatorFilterButton();
+  closeCreatorFilterPopover();
+  renderTable();
 }
 
 function updatePaginationControls(total, totalPages) {
@@ -871,7 +964,7 @@ async function loadUserProfilesBatch(userIds, userLogins = [], sourceClips = [])
   userLogins.forEach((login) => state.pendingProfileIds.add(`slug:${login.toLowerCase()}`));
 
   const idToLogin = buildIdToLoginMap(
-    sourceClips.length ? sourceClips : state.allClips.slice(0, PAGE_SIZE)
+    sourceClips.length ? sourceClips : state.allClips.slice(0, state.pageSize)
   );
 
   try {
@@ -1057,7 +1150,7 @@ function openUserPopover(creatorId, creatorSlug, creatorName, anchorEl) {
   }
 
   if (profileKey && !profile?.avatar && !state.clipModalOpen && !state.loading) {
-    const sampleClips = indexedClips || state.allClips.slice(0, PAGE_SIZE);
+    const sampleClips = indexedClips || state.allClips.slice(0, state.pageSize);
     loadUserProfilesBatch(
       creatorId ? [creatorId] : [],
       creatorSlug ? [creatorSlug] : [],
@@ -1100,12 +1193,12 @@ function renderTable({ paginationOnly = false, skipProfiles = false } = {}) {
     applyFilters();
   }
 
-  const start = (state.currentPage - 1) * PAGE_SIZE;
-  const pageClipsPreview = state.filteredClips.slice(start, start + PAGE_SIZE);
+  const start = (state.currentPage - 1) * state.pageSize;
+  const pageClipsPreview = state.filteredClips.slice(start, start + state.pageSize);
   syncProfilesFromClips(pageClipsPreview);
 
   const total = state.filteredClips.length;
-  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const totalPages = Math.max(1, Math.ceil(total / state.pageSize));
   const pageClips = pageClipsPreview;
 
   clipsBody.innerHTML = '';
@@ -1233,7 +1326,7 @@ function goToPage(delta) {
     applyFilters();
   }
 
-  const totalPages = Math.max(1, Math.ceil(state.filteredClips.length / PAGE_SIZE));
+  const totalPages = Math.max(1, Math.ceil(state.filteredClips.length / state.pageSize));
   const nextPage = state.currentPage + delta;
 
   if (nextPage < 1 || nextPage > totalPages) {
@@ -1247,6 +1340,71 @@ function goToPage(delta) {
     state.pageNavScheduled = false;
     renderTable({ paginationOnly: true });
   });
+}
+
+function syncPageSizeSelects() {
+  const value = String(state.pageSize);
+  if (pageSizeValue) {
+    pageSizeValue.textContent = value;
+  }
+
+  pageSizeOptions.forEach((option) => {
+    const selected = option.dataset.value === value;
+    option.classList.toggle('selected', selected);
+    option.setAttribute('aria-selected', selected ? 'true' : 'false');
+  });
+}
+
+function setPageSize(value, { persist = true } = {}) {
+  const nextSize = normalizePageSize(value);
+  if (nextSize === state.pageSize) {
+    syncPageSizeSelects();
+    closePageSizeMenu();
+    return;
+  }
+
+  state.pageSize = nextSize;
+  state.currentPage = 1;
+  syncPageSizeSelects();
+  closePageSizeMenu();
+
+  if (persist) {
+    chrome.storage.local.set({ [PAGE_SIZE_STORAGE_KEY]: nextSize }).catch(() => {});
+  }
+
+  renderTable({ paginationOnly: true });
+}
+
+async function loadPageSizePreference() {
+  try {
+    const data = await chrome.storage.local.get([PAGE_SIZE_STORAGE_KEY]);
+    state.pageSize = normalizePageSize(data[PAGE_SIZE_STORAGE_KEY]);
+  } catch {
+    state.pageSize = DEFAULT_PAGE_SIZE;
+  }
+
+  syncPageSizeSelects();
+}
+
+function openPageSizeMenu() {
+  if (!pageSizeSelect || !pageSizeTrigger || !pageSizeMenu) {
+    return;
+  }
+
+  closeSortMenu();
+  pageSizeMenu.classList.remove('hidden');
+  pageSizeSelect.classList.add('open');
+  pageSizeTrigger.setAttribute('aria-expanded', 'true');
+}
+
+function closePageSizeMenu() {
+  if (!pageSizeSelect || !pageSizeTrigger || !pageSizeMenu) {
+    return;
+  }
+
+  pageSizeMenu.classList.add('hidden');
+  pageSizeSelect.classList.remove('open');
+  pageSizeTrigger.setAttribute('aria-expanded', 'false');
 }
 
 function setSort(value) {
@@ -1265,6 +1423,7 @@ function setSort(value) {
 }
 
 function openSortMenu() {
+  closePageSizeMenu();
   sortMenu.classList.remove('hidden');
   sortSelect.classList.add('open');
   sortTrigger.setAttribute('aria-expanded', 'true');
@@ -1278,14 +1437,18 @@ function closeSortMenu() {
 
 function openSettingsModal() {
   updateSettingsLangButtons();
-  loadSettingsAnalyticsToggle();
+  loadSettingsToggles();
   settingsModal.classList.remove('hidden');
 }
 
-async function loadSettingsAnalyticsToggle() {
+async function loadSettingsToggles() {
   const response = await chrome.runtime.sendMessage({ type: 'GET_SETTINGS' });
   if (settingsAnalyticsToggle) {
     settingsAnalyticsToggle.checked = response?.analyticsEnabled === true;
+  }
+  if (settingsNotificationsToggle) {
+    settingsNotificationsToggle.checked = response?.notificationsEnabled === true
+      || (await isNotificationsEnabled());
   }
 }
 
@@ -1765,6 +1928,14 @@ function closeClipModal() {
 }
 
 function handleClipLoadProgress(progress, context) {
+  if (progress.nextCursor) {
+    state.lastLoadNextCursor = progress.nextCursor;
+  }
+
+  if (progress.phase === 'done') {
+    return;
+  }
+
   if (progress.phase === 'partial' && !context.shownPartial) {
     context.shownPartial = true;
     scheduleTableUpdateDuringLoad(progress);
@@ -1785,22 +1956,17 @@ function handleClipLoadProgress(progress, context) {
     }
 
     state.clipsLoadedCount = state.allClips.length;
-    state.loadCanResume = Boolean(progress.hasMore && progress.nextCursor != null);
-    state.resumeCursor = state.loadCanResume ? progress.nextCursor : null;
+    state.resumeCursor = resolveResumeCursor(progress.nextCursor);
+    state.loadCanResume = Boolean(state.resumeCursor);
+    state.lastLoadNextCursor = state.resumeCursor;
 
     if (state.loadCanResume) {
       state.clipsTotalLocked = false;
-      const hint = state.broadcaster?.clipsCount;
       const loaded = state.allClips.length;
-
-      if (hint && hint > loaded) {
-        state.clipsTotalExpected = Math.max(state.clipsTotalExpected || 0, hint);
-      } else {
-        state.clipsTotalExpected = Math.max(
-          state.clipsTotalExpected || 0,
-          loaded + CLIPS_PAGE_LIMIT
-        );
-      }
+      state.clipsTotalExpected = Math.max(
+        state.clipsTotalExpected || 0,
+        loaded + CLIPS_PAGE_LIMIT
+      );
     } else {
       applyClipsTotalUpdate(
         progress.totalCount,
@@ -1823,6 +1989,39 @@ function handleClipLoadProgress(progress, context) {
   }
 }
 
+function resolveResumeCursor(preferred = null) {
+  if (isKickClipsCursor(preferred) && preferred !== 0 && preferred !== '0') {
+    return String(preferred);
+  }
+
+  if (isKickClipsCursor(state.resumeCursor) && state.resumeCursor !== 0 && state.resumeCursor !== '0') {
+    return String(state.resumeCursor);
+  }
+
+  if (isKickClipsCursor(state.lastLoadNextCursor) && state.lastLoadNextCursor !== 0 && state.lastLoadNextCursor !== '0') {
+    return String(state.lastLoadNextCursor);
+  }
+
+  return buildKickClipsCursor(state.allClips[state.allClips.length - 1]);
+}
+
+function refreshLoadProgressUi() {
+  const loaded = getLoadedClipsCount();
+  updateBroadcasterInfo(loaded);
+
+  if (contentPanel.classList.contains('hidden')) {
+    return;
+  }
+
+  if (filtersNeedRefresh()) {
+    applyFilters();
+  }
+
+  const total = state.filteredClips.length;
+  const totalPages = Math.max(1, Math.ceil(total / state.pageSize));
+  updatePaginationControls(total, totalPages);
+}
+
 async function runClipLoad({ forceRefresh = false, resume = false } = {}) {
   if (!channel) {
     showError(tr('noChannelInUrl'));
@@ -1843,6 +2042,7 @@ async function runClipLoad({ forceRefresh = false, resume = false } = {}) {
   if (!resume) {
     state.loadCanResume = false;
     state.resumeCursor = null;
+    state.lastLoadNextCursor = null;
     state.clipsTotalExpected = null;
     state.clipsTotalLocked = false;
     state.clipsLoadedCount = 0;
@@ -1855,33 +2055,16 @@ async function runClipLoad({ forceRefresh = false, resume = false } = {}) {
     hideLoadingBanner();
   } else {
     state.clipsTotalLocked = false;
-    const loaded = state.allClips.length;
-    const hint = state.broadcaster?.clipsCount;
-
-    if (hint && hint > loaded) {
-      state.clipsTotalExpected = Math.max(state.clipsTotalExpected || 0, hint);
-    }
-
     showContent();
     showActiveLoadBanner(getLoadingBannerText());
   }
 
   const loadContext = { shownPartial: resume && state.allClips.length > 0 };
-  const resumeKnownTotal = (() => {
-    const loaded = state.allClips.length;
-    const hint = state.broadcaster?.clipsCount;
-
-    if (hint && hint > loaded) {
-      return hint;
-    }
-
-    return null;
-  })();
-  const loadOptions = resume
+  let loadOptions = resume
     ? {
       initialClips: state.allClips,
-      startCursor: state.resumeCursor,
-      knownTotalCount: resumeKnownTotal
+      startCursor: resolveResumeCursor(state.resumeCursor),
+      knownTotalCount: null
     }
     : {};
 
@@ -1897,11 +2080,16 @@ async function runClipLoad({ forceRefresh = false, resume = false } = {}) {
         replaceAllClips(cacheResponse.clips);
         state.broadcaster = cacheResponse.broadcaster;
         state.broadcasterUserId = cacheResponse.broadcaster?.userId || '';
-        setClipsTotalExpected(cacheResponse.total ?? cacheResponse.clips?.length ?? null, true);
         state.currentPage = 1;
-        updateBroadcasterInfo(state.allClips.length);
-        showContent();
         scheduleCreatorIndexRebuild();
+
+        const loaded = state.allClips.length;
+        setClipsTotalExpected(loaded, true);
+        if (state.broadcaster) {
+          state.broadcaster.clipsCount = loaded;
+        }
+        showContent();
+        hideLoadingBanner();
         renderTable();
         return;
       }
@@ -1917,7 +2105,8 @@ async function runClipLoad({ forceRefresh = false, resume = false } = {}) {
 
       state.broadcaster = broadcasterResponse.broadcaster;
       state.broadcasterUserId = broadcasterResponse.broadcaster.userId || '';
-      state.clipsTotalExpected = broadcasterResponse.broadcaster.clipsCount || null;
+      // Do not trust Kick channel clipsCount — it is often higher than public clips.
+      state.clipsTotalExpected = null;
       state.clipsTotalLocked = false;
       replaceAllClips([]);
       state.currentPage = 1;
@@ -1926,6 +2115,7 @@ async function runClipLoad({ forceRefresh = false, resume = false } = {}) {
       updatePaginationControls(0, 1);
       showLoadingBanner(getLoadingBannerText());
       loadContext.shownPartial = false;
+      loadOptions = {};
     }
 
     const clips = await loadAllClips(
@@ -1942,11 +2132,15 @@ async function runClipLoad({ forceRefresh = false, resume = false } = {}) {
 
     replaceAllClips(clips);
     state.clipsLoadedCount = clips.length;
+    scheduleCreatorIndexRebuild();
+
     state.clipsTotalExpected = clips.length;
     state.clipsTotalLocked = true;
     state.loadCanResume = false;
     state.resumeCursor = null;
-    scheduleCreatorIndexRebuild();
+    if (state.broadcaster) {
+      state.broadcaster.clipsCount = clips.length;
+    }
     updateBroadcasterInfo(clips.length);
 
     await chrome.runtime.sendMessage({
@@ -1973,6 +2167,7 @@ async function runClipLoad({ forceRefresh = false, resume = false } = {}) {
   } finally {
     state.loading = false;
     state.loadAbortController = null;
+    refreshLoadProgressUi();
   }
 }
 
@@ -2002,18 +2197,24 @@ function waitForLoadToFinish(timeoutMs = 90000) {
 }
 
 async function resumeClipLoading() {
-  if (!state.loadCanResume || state.resumeCursor == null) {
+  const cursor = resolveResumeCursor();
+  if (!state.loadCanResume || !cursor) {
     return;
   }
+
+  state.resumeCursor = cursor;
+  state.lastLoadNextCursor = cursor;
 
   if (state.loading) {
     state.loadAbortController?.abort();
     await waitForLoadToFinish();
   }
 
-  if (!state.loadCanResume || state.resumeCursor == null) {
+  if (!state.loadCanResume) {
     return;
   }
+
+  state.resumeCursor = resolveResumeCursor(cursor);
 
   try {
     await runClipLoad({ resume: true });
@@ -2089,11 +2290,75 @@ nextButtons.forEach((button) => {
   button.addEventListener('click', () => goToPage(1));
 });
 
+if (pageSizeTrigger) {
+  pageSizeTrigger.addEventListener('click', (event) => {
+    event.stopPropagation();
+    if (pageSizeSelect.classList.contains('open')) {
+      closePageSizeMenu();
+    } else {
+      openPageSizeMenu();
+    }
+  });
+}
+
+pageSizeOptions.forEach((option) => {
+  option.addEventListener('click', (event) => {
+    event.stopPropagation();
+    setPageSize(option.dataset.value);
+  });
+});
+
 searchInput.addEventListener('input', () => {
   state.search = searchInput.value;
   state.currentPage = 1;
   renderTable();
 });
+
+creatorFilterBtn.addEventListener('click', (event) => {
+  event.stopPropagation();
+  if (creatorFilterPopover.classList.contains('hidden')) {
+    openCreatorFilterPopover();
+  } else {
+    closeCreatorFilterPopover();
+  }
+});
+
+creatorFilterPopover.addEventListener('click', (event) => {
+  event.stopPropagation();
+});
+
+creatorFilterApply.addEventListener('click', () => {
+  applyCreatorFilter(creatorFilterInput.value);
+});
+
+creatorFilterClear.addEventListener('click', () => {
+  creatorFilterInput.value = '';
+  applyCreatorFilter('');
+});
+
+creatorFilterInput.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    applyCreatorFilter(creatorFilterInput.value);
+  }
+
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    closeCreatorFilterPopover();
+  }
+});
+
+window.addEventListener('resize', () => {
+  if (!creatorFilterPopover.classList.contains('hidden')) {
+    positionCreatorFilterPopover();
+  }
+});
+
+window.addEventListener('scroll', () => {
+  if (!creatorFilterPopover.classList.contains('hidden')) {
+    closeCreatorFilterPopover();
+  }
+}, true);
 
 sortTrigger.addEventListener('click', (event) => {
   event.stopPropagation();
@@ -2114,6 +2379,19 @@ sortOptions.forEach((option) => {
 document.addEventListener('click', (event) => {
   if (!sortSelect.contains(event.target)) {
     closeSortMenu();
+  }
+
+  if (pageSizeSelect && !pageSizeSelect.contains(event.target)) {
+    closePageSizeMenu();
+  }
+
+  if (
+    !creatorFilterPopover.classList.contains('hidden')
+    && !creatorFilterPopover.contains(event.target)
+    && event.target !== creatorFilterBtn
+    && !creatorFilterBtn.contains(event.target)
+  ) {
+    closeCreatorFilterPopover();
   }
 
   if (userPopover.classList.contains('hidden')) {
@@ -2146,8 +2424,14 @@ document.addEventListener('keydown', (event) => {
     return;
   }
 
+  if (!creatorFilterPopover.classList.contains('hidden')) {
+    closeCreatorFilterPopover();
+    return;
+  }
+
   closeConfirmDialog();
   closeSortMenu();
+  closePageSizeMenu();
   closeSettingsModal();
   closeChannelModal();
 });
@@ -2174,6 +2458,13 @@ if (settingsAnalyticsToggle) {
       type: 'ANALYTICS_SET_ENABLED',
       enabled
     });
+    trackAnalytics('sc');
+  });
+}
+
+if (settingsNotificationsToggle) {
+  settingsNotificationsToggle.addEventListener('change', async () => {
+    await setNotificationsEnabled(settingsNotificationsToggle.checked);
     trackAnalytics('sc');
   });
 }
@@ -2279,6 +2570,8 @@ function applyPageTranslations() {
   if (settingsLearnMoreBtn) {
     settingsLearnMoreBtn.textContent = tr('analyticsLearnMore');
   }
+  document.getElementById('settings-notifications-label').textContent = tr('notificationsLabel');
+  document.getElementById('settings-notifications-hint').textContent = tr('notificationsHint');
   document.getElementById('settings-transparency-link').textContent = tr('transparencyReport');
   document.getElementById('settings-privacy-link').textContent = tr('privacyPolicy');
   settingsChangeChannelBtn.textContent = tr('changeChannel');
@@ -2310,14 +2603,44 @@ function applyPageTranslations() {
   nextButtons.forEach((button) => {
     button.textContent = tr('forward');
   });
+  if (pageSizeLabel) {
+    pageSizeLabel.textContent = tr('pageSizeLabel');
+  }
+  if (pageSizeSelect) {
+    pageSizeSelect.setAttribute('aria-label', tr('pageSizeAria'));
+  }
+  if (pageSizeTrigger) {
+    pageSizeTrigger.setAttribute('aria-label', tr('pageSizeAria'));
+  }
+
+  if (footerGithub) {
+    footerGithub.setAttribute('aria-label', tr('githubAria'));
+    footerGithub.title = 'GitHub';
+  }
+  if (footerEmail) {
+    footerEmail.setAttribute('aria-label', tr('emailAria'));
+    footerEmail.title = CONTACT_EMAIL;
+  }
 
   const headers = document.querySelectorAll('.clips-table thead th');
-  const headerKeys = ['colNum', 'colCreator', 'colClip', 'colDate', 'colViews', 'colDuration'];
+  const headerKeys = ['colNum', null, 'colClip', 'colDate', 'colViews', 'colDuration'];
   headers.forEach((header, index) => {
     if (headerKeys[index]) {
       header.textContent = tr(headerKeys[index]);
     }
   });
+
+  if (colCreatorLabel) {
+    colCreatorLabel.textContent = tr('colCreator');
+  }
+  if (creatorFilterLabel) {
+    creatorFilterLabel.textContent = tr('creatorFilterLabel');
+  }
+  creatorFilterBtn.setAttribute('aria-label', tr('creatorFilterAria'));
+  creatorFilterInput.placeholder = tr('creatorFilterPlaceholder');
+  creatorFilterApply.textContent = tr('creatorFilterApply');
+  creatorFilterClear.textContent = tr('creatorFilterClear');
+  updateCreatorFilterButton();
 
   sortOptions.forEach((option) => {
     const label = option.querySelector('.custom-select-option-label');
@@ -2330,7 +2653,9 @@ function applyPageTranslations() {
 
 async function initPage() {
   await loadLanguage();
+  await loadPageSizePreference();
   applyPageTranslations();
+  startNotificationPolling();
   trackAnalytics('tp');
   if (channel) {
     trackChannelAnalytics(channel);
@@ -2343,7 +2668,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
     return;
   }
 
-  const next = changes.language.newValue === 'ru' ? 'ru' : 'en';
+  const next = normalizeLang(changes.language.newValue);
   if (next === getLanguage()) {
     return;
   }
@@ -2352,5 +2677,39 @@ chrome.storage.onChanged.addListener((changes, area) => {
     refreshAllTranslations();
   }).catch(() => {});
 });
+
+async function copyContactEmail() {
+  try {
+    await navigator.clipboard.writeText(CONTACT_EMAIL);
+  } catch {
+    const input = document.createElement('input');
+    input.value = CONTACT_EMAIL;
+    document.body.appendChild(input);
+    input.select();
+    document.execCommand('copy');
+    input.remove();
+  }
+
+  if (!footerEmailFeedback) {
+    return;
+  }
+
+  footerEmailFeedback.textContent = tr('emailCopied');
+  footerEmailFeedback.classList.remove('hidden');
+
+  if (emailCopiedTimer) {
+    clearTimeout(emailCopiedTimer);
+  }
+
+  emailCopiedTimer = setTimeout(() => {
+    footerEmailFeedback.classList.add('hidden');
+  }, 2000);
+}
+
+if (footerEmail) {
+  footerEmail.addEventListener('click', () => {
+    copyContactEmail().catch(() => {});
+  });
+}
 
 initPage();

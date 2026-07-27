@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>KickClips</title>
+  <title>Kick Clips Viewer</title>
   <link rel="stylesheet" href="tracking.css">
 </head>
 <body>
@@ -81,7 +81,23 @@
           <thead>
             <tr>
               <th class="col-num">#</th>
-              <th class="col-creator">Username</th>
+              <th class="col-creator">
+                <span class="col-creator-header">
+                  <span id="col-creator-label">Username</span>
+                  <button
+                    id="creator-filter-btn"
+                    class="creator-filter-btn"
+                    type="button"
+                    aria-label="Filter by username"
+                    aria-expanded="false"
+                    aria-haspopup="true"
+                  >
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                      <path d="M3 5h18l-7 8v5l-4 2v-7L3 5z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
+                    </svg>
+                  </button>
+                </span>
+              </th>
               <th class="col-clip">Clip</th>
               <th class="col-date">Created</th>
               <th class="col-views">Views</th>
@@ -96,7 +112,52 @@
 
       <div class="pagination-bar pagination-bar-bottom">
         <button class="btn prev-btn" type="button" disabled>Back</button>
-        <span class="page-info">Page 1 of 1</span>
+        <div class="pagination-center">
+          <span class="page-info">Page 1 of 1</span>
+          <div class="page-size-control">
+            <span class="page-size-label">Per page</span>
+            <div id="page-size-select" class="custom-select page-size-select" aria-label="Clips per page">
+              <button type="button" class="custom-select-trigger" aria-haspopup="listbox" aria-expanded="false">
+                <span class="custom-select-value">100</span>
+                <span class="custom-select-arrow" aria-hidden="true"></span>
+              </button>
+              <ul class="custom-select-menu hidden" role="listbox">
+                <li class="custom-select-option" role="option" data-value="30" aria-selected="false">
+                  <span class="custom-select-option-label">30</span>
+                  <span class="custom-select-check" aria-hidden="true"></span>
+                </li>
+                <li class="custom-select-option" role="option" data-value="40" aria-selected="false">
+                  <span class="custom-select-option-label">40</span>
+                  <span class="custom-select-check" aria-hidden="true"></span>
+                </li>
+                <li class="custom-select-option" role="option" data-value="50" aria-selected="false">
+                  <span class="custom-select-option-label">50</span>
+                  <span class="custom-select-check" aria-hidden="true"></span>
+                </li>
+                <li class="custom-select-option" role="option" data-value="60" aria-selected="false">
+                  <span class="custom-select-option-label">60</span>
+                  <span class="custom-select-check" aria-hidden="true"></span>
+                </li>
+                <li class="custom-select-option" role="option" data-value="70" aria-selected="false">
+                  <span class="custom-select-option-label">70</span>
+                  <span class="custom-select-check" aria-hidden="true"></span>
+                </li>
+                <li class="custom-select-option" role="option" data-value="80" aria-selected="false">
+                  <span class="custom-select-option-label">80</span>
+                  <span class="custom-select-check" aria-hidden="true"></span>
+                </li>
+                <li class="custom-select-option" role="option" data-value="90" aria-selected="false">
+                  <span class="custom-select-option-label">90</span>
+                  <span class="custom-select-check" aria-hidden="true"></span>
+                </li>
+                <li class="custom-select-option selected" role="option" data-value="100" aria-selected="true">
+                  <span class="custom-select-option-label">100</span>
+                  <span class="custom-select-check" aria-hidden="true"></span>
+                </li>
+              </ul>
+            </div>
+          </div>
+        </div>
         <button class="btn next-btn" type="button" disabled>Next</button>
       </div>
     </section>
@@ -107,6 +168,21 @@
     </section>
   </div>
 
+  <div id="creator-filter-popover" class="creator-filter-popover hidden" role="dialog">
+    <label id="creator-filter-label" for="creator-filter-input">Username</label>
+    <input
+      id="creator-filter-input"
+      type="text"
+      autocomplete="off"
+      spellcheck="false"
+      placeholder="e.g. Meiweif"
+    >
+    <div class="creator-filter-actions">
+      <button id="creator-filter-clear" class="btn" type="button">Clear</button>
+      <button id="creator-filter-apply" class="btn btn-secondary" type="button">Apply</button>
+    </div>
+  </div>
+
   <div id="settings-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title">
     <div class="modal-backdrop" data-close-settings></div>
     <div class="modal-card">
@@ -115,6 +191,7 @@
       <div class="language-options">
         <button type="button" class="lang-btn" data-lang="en" id="settings-lang-en">EN</button>
         <button type="button" class="lang-btn" data-lang="ru" id="settings-lang-ru">RU</button>
+        <button type="button" class="lang-btn" data-lang="tr" id="settings-lang-tr">TR</button>
       </div>
       <div class="settings-analytics">
         <div class="analytics-row">
@@ -124,6 +201,16 @@
           </div>
           <label class="toggle">
             <input type="checkbox" id="settings-analytics-toggle">
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+        <div class="analytics-row settings-notifications-row">
+          <div class="analytics-row-text">
+            <strong id="settings-notifications-label"></strong>
+            <p id="settings-notifications-hint" class="settings-hint"></p>
+          </div>
+          <label class="toggle">
+            <input type="checkbox" id="settings-notifications-toggle">
             <span class="toggle-slider"></span>
           </label>
         </div>
@@ -195,6 +282,34 @@
     </div>
     <div id="user-popover-body" class="user-popover-body"></div>
   </div>
+
+  <footer class="page-footer">
+    <a
+      id="footer-github"
+      class="footer-icon-link"
+      href="https://github.com/Meiweif/KickClipsViewer"
+      target="_blank"
+      rel="noopener noreferrer"
+      aria-label="Open GitHub repository"
+      title="GitHub"
+    >
+      <svg class="footer-icon" viewBox="0 0 16 16" width="20" height="20" aria-hidden="true">
+        <path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/>
+      </svg>
+    </a>
+    <button
+      id="footer-email"
+      class="footer-icon-btn"
+      type="button"
+      aria-label="Copy email address"
+      title="meiweif@proton.me"
+    >
+      <svg class="footer-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+        <path fill="currentColor" d="M20 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 4-8 5L4 8V6l8 5 8-5v2z"/>
+      </svg>
+    </button>
+    <span id="footer-email-feedback" class="footer-email-feedback hidden" aria-live="polite"></span>
+  </footer>
 
   <script src="../lib/hls.min.js"></script>
   <script src="tracking.js" type="module"></script>

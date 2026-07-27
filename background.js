@@ -20,6 +20,9 @@ const clipCache = new Map();
 const profileCache = new Map();
 const pendingProfileKeys = new Set();
 
+/** Bump when clip-fetch strategy changes so stale partial caches are ignored. */
+const CLIPS_CACHE_VERSION = 2;
+
 function storeProfile(profile) {
   if (!profile) {
     return;
@@ -67,7 +70,23 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
 
   if (message.type === 'GET_CHANNEL_CLIPS') {
-    getChannelClipsPage(message.slug, message.cursor, message.broadcasterUserId || '')
+    const options = {};
+    if (message.sort) {
+      options.sort = message.sort;
+    }
+    if (message.time) {
+      options.time = message.time;
+    }
+    if (message.period) {
+      options.period = message.period;
+    }
+
+    getChannelClipsPage(
+      message.slug,
+      message.cursor,
+      message.broadcasterUserId || '',
+      options
+    )
       .then((page) => sendResponse({ ok: true, ...page }))
       .catch((error) => sendResponse({ ok: false, error: error.message }));
     return true;
@@ -112,28 +131,36 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       clipCache.delete(login);
     }
     if (login && clipCache.has(login) && !message.forceRefresh) {
-      sendResponse({ ok: true, cached: true, ...clipCache.get(login) });
-    } else {
-      sendResponse({ ok: true, cached: false });
+      const cached = clipCache.get(login);
+      if (cached?.cacheVersion === CLIPS_CACHE_VERSION) {
+        sendResponse({ ok: true, cached: true, ...cached });
+        return false;
+      }
+      clipCache.delete(login);
     }
+    sendResponse({ ok: true, cached: false });
     return false;
   }
 
   if (message.type === 'SAVE_CLIPS_CACHE') {
     const login = message.channel?.trim().toLowerCase();
     if (login) {
-      clipCache.set(login, message.payload);
+      clipCache.set(login, {
+        ...message.payload,
+        cacheVersion: CLIPS_CACHE_VERSION
+      });
     }
     sendResponse({ ok: true });
     return false;
   }
 
   if (message.type === 'GET_SETTINGS') {
-    chrome.storage.local.get(['lastChannel', 'analyticsEnabled'], (data) => {
+    chrome.storage.local.get(['lastChannel', 'analyticsEnabled', 'notificationsEnabled'], (data) => {
       sendResponse({
         ok: true,
         lastChannel: data.lastChannel || '',
-        analyticsEnabled: data.analyticsEnabled === true
+        analyticsEnabled: data.analyticsEnabled === true,
+        notificationsEnabled: data.notificationsEnabled === true
       });
     });
     return true;

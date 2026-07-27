@@ -126,6 +126,20 @@ body {
   gap: 12px;
 }
 
+.notifications-row {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid #2f2f35;
+}
+
+.notifications-hint {
+  margin: 4px 0 0;
+  color: #adb1b8;
+  font-size: 12px;
+  line-height: 1.4;
+  font-weight: 400;
+}
+
 .analytics-row-text {
   flex: 1;
 }

@@ -1,0 +1,11 @@
+{
+  "extName": {
+    "message": "Kick Clips Viewer"
+  },
+  "extDescription": {
+    "message": "Kick kanalındaki tüm klipleri sayfalama, sıralama, arama ve yerleşik oynatıcı ile görüntüleyin."
+  },
+  "extActionTitle": {
+    "message": "Kick Clips Viewer"
+  }
+}

@@ -6,9 +6,11 @@ import {
   applyChannelPaste,
   finalizeChannelInput
 } from '../lib/channel-input.js';
+import { setNotificationsEnabled } from '../lib/notifications.js';
 
 const langButtons = document.querySelectorAll('.lang-btn');
 const analyticsToggle = document.getElementById('analytics-toggle');
+const notificationsToggle = document.getElementById('notifications-toggle');
 const learnMoreBtn = document.getElementById('learn-more-btn');
 const saveBtn = document.getElementById('save-btn');
 const stepSetup = document.getElementById('step-setup');
@@ -36,6 +38,8 @@ function applyTranslations() {
   document.getElementById('badge-disable').textContent = t('analyticsCanDisable');
   document.getElementById('analytics-label').textContent = t('analyticsLabel');
   learnMoreBtn.textContent = t('analyticsLearnMore');
+  document.getElementById('notifications-label').textContent = t('onboardingNotificationsLabel');
+  document.getElementById('notifications-hint').textContent = t('notificationsHint');
   saveBtn.textContent = t('onboardingSave');
   document.getElementById('channel-step-text').textContent = t('onboardingChannelStep');
   document.getElementById('channel-label').textContent = t('channelLabel');
@@ -71,6 +75,7 @@ learnMoreBtn.addEventListener('click', () => {
 
 saveBtn.addEventListener('click', async () => {
   const analyticsEnabled = analyticsToggle.checked;
+  const notificationsEnabled = notificationsToggle.checked;
 
   await chrome.runtime.sendMessage({
     type: 'ANALYTICS_SET_ENABLED',
@@ -78,6 +83,7 @@ saveBtn.addEventListener('click', async () => {
     fromOnboarding: true
   });
 
+  await setNotificationsEnabled(notificationsEnabled);
   await chrome.storage.local.set({ onboardingComplete: true });
 
   stepSetup.classList.add('hidden');
@@ -144,8 +150,9 @@ async function initOnboarding() {
   await loadLanguage();
   applyTranslations();
 
-  const data = await chrome.storage.local.get(['analyticsEnabled']);
+  const data = await chrome.storage.local.get(['analyticsEnabled', 'notificationsEnabled']);
   analyticsToggle.checked = data.analyticsEnabled === true;
+  notificationsToggle.checked = data.notificationsEnabled === true;
 }
 
 initOnboarding();

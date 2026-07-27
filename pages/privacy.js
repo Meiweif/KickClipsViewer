@@ -175,7 +175,9 @@ async function render(lang) {
   document.documentElement.lang = lang;
   document.getElementById('page-title').textContent = lang === 'ru'
     ? 'Политика конфиденциальности'
-    : 'Privacy Policy';
+    : lang === 'tr'
+      ? 'Gizlilik Politikası'
+      : 'Privacy Policy';
   document.getElementById('transparency-link').textContent = data.transparencyLink;
   document.getElementById('doc-content').innerHTML = data.html;
   document.getElementById('doc-updated').textContent = data.updated;
@@ -189,10 +191,14 @@ async function render(lang) {
 
 document.querySelectorAll('.lang-btn').forEach((button) => {
   button.addEventListener('click', () => {
-    render(button.dataset.lang === 'ru' ? 'ru' : 'en');
+    const lang = button.dataset.lang === 'ru' || button.dataset.lang === 'tr'
+      ? button.dataset.lang
+      : 'en';
+    render(lang);
   });
 });
 
 chrome.storage.local.get(['language']).then((data) => {
-  render(data.language === 'ru' ? 'ru' : 'en');
+  const lang = data.language === 'ru' || data.language === 'tr' ? data.language : 'en';
+  render(lang);
 });
